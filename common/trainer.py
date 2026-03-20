@@ -375,6 +375,7 @@ class Trainer(AbstractTrainer):
     def _generate_tsne_visualization(self, epoch_idx):
         """
         基于模型训练后特征 (Specific Space) 与真实聚类标签的 t-SNE 与质量评估
+        (已修复度量冲突、颜色复用、特征输入断层等学术画图Bug)
         """
         if not self.tsne_enabled or epoch_idx % self.tsne_interval != 0:
             return
@@ -384,70 +385,107 @@ class Trainer(AbstractTrainer):
         try:
             self.model.eval()
             with torch.no_grad():
-                # 【导师建议1】：使用模型前向传播后的解耦特征 (Specific Space) 评估聚类
                 if not hasattr(self.model, 'mge'):
-                    return
-                _, _, item_image_s, item_text_s = self.model.mge()
-
-                # 融合视觉和文本特征代表该物品的整体特有特征 (或者任选其一)
-                item_image_s = F.normalize(item_image_s, p=2, dim=-1)
-                item_text_s = F.normalize(item_text_s, p=2, dim=-1)
-                s_feat = (item_image_s + item_text_s) / 2.0
-
-
-                n_items = s_feat.shape[0]
-                sample_size = min(self.tsne_sample_size, n_items)
-
-                # 采样
-                np.random.seed(42)
-                indices = np.random.choice(n_items, sample_size, replace=False)
-                sampled_embeddings = s_feat[indices].cpu().numpy()
-
-                # 【导师建议2】：使用真正的聚类标签 (层级化社区ID) 进行评估！
-                if hasattr(self.model, 'item_community_map'):
-                    true_labels = self.model.item_community_map[indices].cpu().numpy()
-                else:
-                    self.logger.warning("No item_community_map found. Skip clustering evaluation.")
                     return
 
                 # ==========================================
-                # 计算科研级聚类指标 (Silhouette, CH, DB)
+                # 1. 提取真实的、包含梯度的特征输入 mge
+                # ==========================================
+                v_emb = getattr(self.model, 'image_embedding', None)
+                t_emb = getattr(self.model, 'text_embedding', None)
+                v_weight = v_emb.weight if v_emb is not None else None
+                t_weight = t_emb.weight if t_emb is not None else None
+
+                # 适配修改过签名的 mge 方法
+                try:
+                    _, _, item_image_s, item_text_s = self.model.mge(v_emb=v_weight, t_emb=t_weight)
+                except TypeError:
+                    # 如果 mge 还没改签名，走老逻辑兜底
+                    _, _, item_image_s, item_text_s = self.model.mge()
+
+                # 融合视觉和文本特征代表该物品的整体特有特征
+                item_image_s = F.normalize(item_image_s, p=2, dim=-1)
+                item_text_s = F.normalize(item_text_s, p=2, dim=-1)
+                s_feat = (item_image_s + item_text_s) / 2.0
+                s_feat = F.normalize(s_feat, p=2, dim=-1)  # 再次归一化以确保位于单位超球面上
+
+                # ==========================================
+                # 2. 获取真实标签并进行 Top-K 社区过滤 (避免颜色灾难)
+                # ==========================================
+                if not hasattr(self.model, 'item_community_map'):
+                    self.logger.warning("No item_community_map found. Skip clustering evaluation.")
+                    return
+
+                all_labels = self.model.item_community_map.cpu().numpy()
+
+                # 统计各个社区的大小，只取最大的 10 个社区进行可视化
+                unique_labels, label_counts = np.unique(all_labels, return_counts=True)
+                top_10_communities = unique_labels[np.argsort(-label_counts)][:10]
+
+                # 过滤出只属于这 10 个核心社区的物品索引
+                mask = np.isin(all_labels, top_10_communities)
+                valid_indices = np.where(mask)[0]
+
+                # ==========================================
+                # 3. 采样并准备降维数据
+                # ==========================================
+                sample_size = min(self.tsne_sample_size, len(valid_indices))
+                np.random.seed(42)
+                indices = np.random.choice(valid_indices, sample_size, replace=False)
+
+                sampled_embeddings = s_feat[indices].cpu().numpy()
+                true_labels = all_labels[indices]
+
+                # 将离散标签重新映射为 0~9，方便使用 tab10 调色板
+                label_mapping = {label: idx for idx, label in enumerate(np.unique(true_labels))}
+                mapped_labels = np.array([label_mapping[l] for l in true_labels])
+
+                # ==========================================
+                # 4. 计算科研级聚类指标 (强制使用 Cosine 距离)
                 # ==========================================
                 silhouette_score_val = 0.0
                 calinski_harabasz_score_val = 0.0
                 davies_bouldin_score_val = 0.0
 
                 from sklearn.metrics import silhouette_score, calinski_harabasz_score, davies_bouldin_score
-                unique_labels = len(np.unique(true_labels))
-                if 1 < unique_labels < sample_size:
-                    silhouette_score_val = silhouette_score(sampled_embeddings, true_labels)
+                if len(np.unique(true_labels)) > 1:
+                    # Silhouette 强制使用 cosine 距离，与对比学习的 InfoNCE 保持数学一致
+                    silhouette_score_val = silhouette_score(sampled_embeddings, true_labels, metric='cosine')
                     calinski_harabasz_score_val = calinski_harabasz_score(sampled_embeddings, true_labels)
                     davies_bouldin_score_val = davies_bouldin_score(sampled_embeddings, true_labels)
 
                 # ==========================================
-                # 执行 t-SNE 降维
+                # 5. 执行 t-SNE 降维 (强制使用 Cosine 距离)
                 # ==========================================
-                tsne = TSNE(n_components=2, perplexity=self.tsne_perplexity, init='pca', random_state=42)
+                # 注意：加入 metric='cosine' 极其重要！
+                tsne = TSNE(n_components=2, perplexity=self.tsne_perplexity, init='pca', metric='cosine',
+                            random_state=42)
                 embeddings_2d = tsne.fit_transform(sampled_embeddings)
 
                 # ==========================================
-                # 绘制图表：颜色代表真实的社区 ID
+                # 6. 绘制图表：仅显示 Top-10 核心社区
                 # ==========================================
-                plt.figure(figsize=(12, 10))
+                plt.figure(figsize=(10, 8))
                 sns.set_style("white")
 
-                # 由于社区可能很多，我们画出散点并用颜色映射社区
+                # 使用 tab10 调色板，确保 10 个类别颜色高对比且不重复
                 scatter = plt.scatter(embeddings_2d[:, 0], embeddings_2d[:, 1],
-                                      c=true_labels, cmap='tab20', alpha=0.8, s=40, edgecolors='w')
+                                      c=mapped_labels, cmap='tab10', alpha=0.8, s=60, edgecolors='w', linewidths=0.5)
 
                 plt.title(f'Semantic Clustering in Specific Space (Epoch {epoch_idx})\n'
                           f'Silhouette: {silhouette_score_val:.4f} | CH: {calinski_harabasz_score_val:.1f} | DB: {davies_bouldin_score_val:.4f}',
                           fontsize=14, fontweight='bold')
-                plt.xticks([]);
+                plt.xticks([])
                 plt.yticks([])
+
+                # 可选：添加图例
+                # plt.legend(*scatter.legend_elements(), title="Communities", bbox_to_anchor=(1.05, 1), loc='upper left')
+
                 plt.tight_layout()
 
-                # 保存
+                # ==========================================
+                # 7. 保存图像
+                # ==========================================
                 save_dir = os.path.join(self.config['checkpoint_dir'], self.config['model'], 'tsne_clustering')
                 os.makedirs(save_dir, exist_ok=True)
                 filepath = os.path.join(save_dir, f"tsne_epoch_{epoch_idx}_sil_{silhouette_score_val:.4f}.png")
@@ -461,4 +499,3 @@ class Trainer(AbstractTrainer):
 
         except Exception as e:
             self.logger.error(f"Error generating t-SNE visualization: {e}")
-

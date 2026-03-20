@@ -362,9 +362,12 @@ class TT6PROTEMP(GeneralRecommender):
         user_nodes, pos_item_nodes, neg_item_nodes = interaction[0], interaction[1], interaction[2]
 
         # 1. 生成所有 GCN 输出
-        # 主路径
-        self.v_rep, self.v_preference = self.v_gcn(self.edge_index_dropv, self.edge_index, self.v_feat)
-        self.t_rep, self.t_preference = self.t_gcn(self.edge_index_dropt, self.edge_index, self.t_feat)
+        # 主路径，必须传入可学习的 embedding weight！
+        v_features = self.image_embedding.weight if self.v_feat is not None else None
+        t_features = self.text_embedding.weight if self.t_feat is not None else None
+
+        self.v_rep, self.v_preference = self.v_gcn(self.edge_index_dropv, self.edge_index, v_features)
+        self.t_rep, self.t_preference = self.t_gcn(self.edge_index_dropt, self.edge_index, t_features)
 
         # 2. 调用辅助方法来生成最终嵌入
         # 主嵌入 (需要保存 user_rep 和 item_rep 用于 mask_f_loss)
@@ -448,23 +451,33 @@ class TT6PROTEMP(GeneralRecommender):
         sim_instance = student_feats @ student_feats.T / temp
         sim_proto = student_feats @ protos.T / temp
 
+        # === 新增：屏蔽自身相似度 ===
+        batch_size = student_feats.shape[0]
+        mask = torch.eye(batch_size, dtype=torch.bool, device=self.device)
+        sim_instance_masked = sim_instance.masked_fill(mask, -1e9)  # 把对角线变成负无穷
+        # ============================
+
         # 难度加权（轻量版，只用跨模态相似度差）
         with torch.no_grad():
             cross_modal_sim = (F.normalize(student_feats, dim=1) *
                                F.normalize(student_feats, dim=1)).sum(dim=1)  # 简化
             difficulty = 1.0 - cross_modal_sim
-            weights = torch.sigmoid(0.5 * difficulty) + 0.5   # 安全区间 [0.5, 1.5]
+            weights = torch.sigmoid(0.5 * difficulty) + 0.5  # 安全区间 [0.5, 1.5]
 
         # 正样本（R + T）
         R_idx = graded_samples['R']
         T_idx = graded_samples['T_v'] if modality_type == 'visual' else graded_samples['T_t']
+
+        # 注意这里 pos_sim 还是从原 sim_instance 取，因为正样本索引里已经排除了自己
         pos_sim = torch.gather(torch.exp(sim_instance), 1, R_idx).sum(1) + \
                   torch.gather(torch.exp(sim_instance), 1, T_idx).sum(1)
         pos_proto = torch.gather(torch.exp(sim_proto), 1,
                                  batch_community_ids.unsqueeze(1)).squeeze(1)
 
-        loss = -torch.log((pos_sim + pos_proto) /
-                          (torch.exp(sim_instance).sum(1) + torch.exp(sim_proto).sum(1) + 1e-8))
+        # === 修改分母：使用 sim_instance_masked ===
+        denominator = torch.exp(sim_instance_masked).sum(1) + torch.exp(sim_proto).sum(1) + 1e-8
+        loss = -torch.log((pos_sim + pos_proto) / denominator)
+
         return (loss * weights).mean()
 
     def calculate_loss(self, interaction):
