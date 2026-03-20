@@ -51,22 +51,13 @@ class TT6PROTEMP(GeneralRecommender):
         # 1. 必须先准备好 mm_adj (邻接矩阵)，因为社区脚本 process_hierarchical_community_pro.py 依赖它
         if self.v_feat is not None:
             self.image_embedding = nn.Embedding.from_pretrained(self.v_feat, freeze=False)
-            # 🚀 稳健提升4：引入 LayerNorm 平滑特征流形
-            self.image_trs = nn.Sequential(
-                nn.Linear(self.v_feat.shape[1], self.feat_embed_dim),
-                nn.LayerNorm(self.feat_embed_dim)
-            )
+            self.image_trs = nn.Linear(self.v_feat.shape[1], self.feat_embed_dim)
         if self.t_feat is not None:
             self.text_embedding = nn.Embedding.from_pretrained(self.t_feat, freeze=False)
-            # 🚀 稳健提升4：引入 LayerNorm 平滑特征流形
-            self.text_trs = nn.Sequential(
-                nn.Linear(self.t_feat.shape[1], self.feat_embed_dim),
-                nn.LayerNorm(self.feat_embed_dim)
-            )
+            self.text_trs = nn.Linear(self.t_feat.shape[1], self.feat_embed_dim)
 
-        # 注：使用 Sequential 后，下面的 Xavier 初始化可以不用管，PyTorch会自动处理 Linear 层，或者保持原样也不会报错。
-        nn.init.xavier_uniform_(self.image_trs[0].weight) if self.v_feat is not None else None
-        nn.init.xavier_uniform_(self.text_trs[0].weight) if self.t_feat is not None else None
+        nn.init.xavier_uniform_(self.image_trs.weight) if self.v_feat is not None else None
+        nn.init.xavier_uniform_(self.text_trs.weight) if self.t_feat is not None else None
 
         mm_adj_file = os.path.join(dataset_path, 'mm_adj_{}.pt'.format(self.knn_k))
         if os.path.exists(mm_adj_file):
@@ -390,13 +381,9 @@ class TT6PROTEMP(GeneralRecommender):
         return pos_scores, neg_scores
 
     def buildItemGraph(self, h):
-        # 🚀 稳健提升2：层级语义聚合 (LightGCN风格)
-        embs = [h]  # 把第0层（初始特征）也加进来
         for i in range(self.n_layers):
             h = torch.sparse.mm(self.mm_adj, h)
-            embs.append(h)
-        # 将所有层的特征堆叠并求均值，防止过平滑
-        return torch.mean(torch.stack(embs, dim=0), dim=0)
+        return h
 
     def _find_graded_samples(self, batch_items, item_image_g, item_text_g, item_image_s, item_text_s, k=10):
         """
@@ -491,9 +478,8 @@ class TT6PROTEMP(GeneralRecommender):
         # =================================================================
         # 模块一: BPR损失计算
         # =================================================================
-        # 🚀 稳健提升3：带边界 m=0.15 的 BPR 损失，增强排序判别力
-        margin = 0.15
-        loss_bpr = -torch.mean(F.logsigmoid(pos_scores - neg_scores - margin))
+        # 使用最基础、标准的BPR损失
+        loss_bpr = -torch.mean(F.logsigmoid(pos_scores - neg_scores))
 
         # =================================================================
         # 模块二: 正则化损失计算
